@@ -179,6 +179,45 @@ const HomePage: React.FC<{ lists: ShoppingList[]; onAddList: (title: string) => 
   );
 };
 
+const PriceInput: React.FC<{
+  value: number;
+  onChange: (val: number) => void;
+  className?: string;
+}> = ({ value, onChange, className }) => {
+  const [localValue, setLocalValue] = useState(value.toString());
+
+  // Sync with prop when prop changes externally (e.g. from DB or another source)
+  // BUT avoid syncing if we are focusing to prevent cursor jumps if remote update happens?
+  // Actually, if we optimistic update, value passed back will match.
+  useEffect(() => {
+    // Only update if significantly different to allow formatting?
+    // Or just simple sync.
+    if (parseFloat(localValue) !== value) {
+      setLocalValue(value.toString());
+    }
+  }, [value]);
+
+  const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const val = e.target.value;
+    setLocalValue(val);
+
+    // Only update parent if it's a valid number
+    const parsed = parseFloat(val);
+    if (!isNaN(parsed)) {
+      onChange(parsed);
+    }
+  };
+
+  return (
+    <input
+      type="number"
+      value={localValue}
+      onChange={handleChange}
+      className={className}
+    />
+  );
+};
+
 const ListDetailPage: React.FC<{
   list: ShoppingList;
   allLists: ShoppingList[];
@@ -462,10 +501,9 @@ const ListDetailPage: React.FC<{
                               <label className="text-[10px] font-bold text-secondary uppercase">Preço Unit.</label>
                               <div className="relative">
                                 <span className="absolute left-2 top-2 text-gray-500 text-xs">R$</span>
-                                <input
-                                  type="number"
+                                <PriceInput
                                   value={item.price}
-                                  onChange={(e) => onUpdateItem(item.id, { price: parseFloat(e.target.value) || 0 })}
+                                  onChange={(val) => onUpdateItem(item.id, { price: val })}
                                   className="w-full bg-white dark:bg-gray-800 border-gray-200 dark:border-gray-700 rounded-lg text-sm font-bold p-2 pl-7 focus:ring-1 focus:ring-primary"
                                 />
                               </div>
@@ -591,6 +629,154 @@ const SettingsPage: React.FC<{ profile: UserProfile; setProfile: React.Dispatch<
 
 // --- Main App Component ---
 
+
+
+const ListDetailWrapper: React.FC<{
+  lists: ShoppingList[];
+  setLists: React.Dispatch<React.SetStateAction<ShoppingList[]>>;
+}> = ({ lists, setLists }) => {
+  const { id } = useParams();
+  const list = lists.find(l => l.id === id);
+
+  if (!list) return <div>Lista não encontrada</div>;
+
+  const onUpdateItem = async (itemId: string, updates: Partial<ShoppingItem>) => {
+    // Optimistic
+    const newItems = list.items.map(i => i.id === itemId ? { ...i, ...updates } : i);
+    setLists(prev => prev.map(l => l.id === list.id ? { ...l, items: newItems } : l));
+
+    await supabase.from('shopping_items').update(updates).eq('id', itemId);
+  };
+
+  const onRemoveItem = async (itemId: string) => {
+    // Optimistic
+    const newItems = list.items.filter(i => i.id !== itemId);
+    setLists(prev => prev.map(l => l.id === list.id ? { ...l, items: newItems } : l));
+
+    await supabase.from('shopping_items').delete().eq('id', itemId);
+  };
+
+  const onAddItem = async (name: string) => {
+    // 1. Optimistic Update
+    const tempId = Math.random().toString();
+    const cat = await categorizeItem(name);
+
+    const newItemOptimistic: ShoppingItem = {
+      id: tempId,
+      name,
+      quantity: '1 un',
+      price: 0,
+      category: cat,
+      completed: false
+    };
+
+    setLists(prev => prev.map(l => l.id === list.id ? { ...l, items: [newItemOptimistic, ...l.items] } : l));
+
+    // 2. DB Insert
+    const { data, error } = await supabase.from('shopping_items').insert({
+      list_id: list.id,
+      name,
+      quantity: '1 un',
+      price: 0,
+      category: cat,
+      completed: false
+    }).select().single();
+
+    if (data) {
+      // 3. Update with real ID
+      setLists(prev => prev.map(l => {
+        if (l.id !== list.id) return l;
+        return {
+          ...l,
+          items: l.items.map(i => i.id === tempId ? { ...i, id: data.id } : i)
+        };
+      }));
+    } else {
+      // 4. Rollback on error
+      console.error('Error adding item:', error);
+      alert('Erro ao salvar item. Verifique sua conexão.');
+      setLists(prev => prev.map(l => l.id === list.id ? { ...l, items: l.items.filter(i => i.id !== tempId) } : l));
+    }
+  };
+
+  const onDuplicateItem = async (originalItem: ShoppingItem) => {
+    // Optimistic
+    const tempId = Math.random().toString();
+    const newItem: ShoppingItem = {
+      ...originalItem,
+      id: tempId,
+      name: `${originalItem.name} (Outra marca)`,
+      completed: false,
+      price: 0,
+      quantity: '1 un'
+    };
+
+    setLists(prev => prev.map(l => l.id === list.id ? { ...l, items: [...l.items, newItem] } : l));
+
+    // DB Insert logic would go here if we were syncing purely via creating "actions", but insert works locally first
+    const { data, error } = await supabase.from('shopping_items').insert({
+      list_id: list.id,
+      name: newItem.name,
+      quantity: newItem.quantity,
+      price: newItem.price,
+      category: newItem.category,
+      completed: false
+    }).select().single();
+
+    if (data) {
+      setLists(prev => prev.map(l => {
+        if (l.id !== list.id) return l;
+        return {
+          ...l,
+          items: l.items.map(i => i.id === tempId ? { ...i, id: data.id } : i)
+        };
+      }));
+    } else {
+      console.error("Error duplicating item", error);
+    }
+  };
+
+  const onTitleChange = async (newTitle: string) => {
+    setLists(prev => prev.map(l => l.id === list.id ? { ...l, title: newTitle } : l));
+    await supabase.from('shopping_lists').update({ title: newTitle }).eq('id', list.id);
+  };
+
+  const onImportItems = async (items: ShoppingItem[]) => {
+    // Optimistic
+    const newItems = items.map(i => ({
+      ...i,
+      id: Math.random().toString(),
+      completed: false, // Reset status
+      // Keep price/qty as reference
+    }));
+
+    setLists(prev => prev.map(l => l.id === list.id ? { ...l, items: [...l.items, ...newItems] } : l));
+
+    // DB Insert
+    const itemsForDb = items.map(i => ({
+      list_id: list.id,
+      name: i.name,
+      quantity: i.quantity,
+      price: i.price,
+      category: i.category,
+      completed: false
+    }));
+
+    const { data, error } = await supabase.from('shopping_items').insert(itemsForDb).select();
+
+    if (data && data.length > 0) {
+      // Ideally syncing back IDs, but for bulk it's complex. 
+      // We rely on next fetch or simple optimistic match if critical.
+      // Given the usage, simple append is fine.
+    } else {
+      console.error("Error importing items", error);
+      alert("Erro ao importar itens.");
+    }
+  };
+
+  return <ListDetailPage list={list} allLists={lists} onUpdateItem={onUpdateItem} onAddItem={onAddItem} onRemoveItem={onRemoveItem} onTitleChange={onTitleChange} onDuplicateItem={onDuplicateItem} onImportItems={onImportItems} />;
+};
+
 const App: React.FC = () => {
   const [lists, setLists] = useState<ShoppingList[]>([]);
   const [profile, setProfile] = useState<UserProfile>(getStoreData().profile); // Keep local profile for now or fetch
@@ -672,148 +858,7 @@ const App: React.FC = () => {
     await supabase.from('shopping_lists').delete().eq('id', listId);
   }, []);
 
-  const ListDetailWrapper = () => {
-    const { id } = useParams();
-    const list = lists.find(l => l.id === id);
 
-    if (!list) return <div>Lista não encontrada</div>;
-
-    const onUpdateItem = async (itemId: string, updates: Partial<ShoppingItem>) => {
-      // Optimistic
-      const newItems = list.items.map(i => i.id === itemId ? { ...i, ...updates } : i);
-      setLists(prev => prev.map(l => l.id === list.id ? { ...l, items: newItems } : l));
-
-      await supabase.from('shopping_items').update(updates).eq('id', itemId);
-    };
-
-    const onRemoveItem = async (itemId: string) => {
-      // Optimistic
-      const newItems = list.items.filter(i => i.id !== itemId);
-      setLists(prev => prev.map(l => l.id === list.id ? { ...l, items: newItems } : l));
-
-      await supabase.from('shopping_items').delete().eq('id', itemId);
-    };
-
-    const onAddItem = async (name: string) => {
-      // 1. Optimistic Update
-      const tempId = Math.random().toString();
-      const cat = await categorizeItem(name);
-
-      const newItemOptimistic: ShoppingItem = {
-        id: tempId,
-        name,
-        quantity: '1 un',
-        price: 0,
-        category: cat,
-        completed: false
-      };
-
-      setLists(prev => prev.map(l => l.id === list.id ? { ...l, items: [newItemOptimistic, ...l.items] } : l));
-
-      // 2. DB Insert
-      const { data, error } = await supabase.from('shopping_items').insert({
-        list_id: list.id,
-        name,
-        quantity: '1 un',
-        price: 0,
-        category: cat,
-        completed: false
-      }).select().single();
-
-      if (data) {
-        // 3. Update with real ID
-        setLists(prev => prev.map(l => {
-          if (l.id !== list.id) return l;
-          return {
-            ...l,
-            items: l.items.map(i => i.id === tempId ? { ...i, id: data.id } : i)
-          };
-        }));
-      } else {
-        // 4. Rollback on error
-        console.error('Error adding item:', error);
-        alert('Erro ao salvar item. Verifique sua conexão.');
-        setLists(prev => prev.map(l => l.id === list.id ? { ...l, items: l.items.filter(i => i.id !== tempId) } : l));
-      }
-    };
-
-    const onDuplicateItem = async (originalItem: ShoppingItem) => {
-      // Optimistic
-      const tempId = Math.random().toString();
-      const newItem: ShoppingItem = {
-        ...originalItem,
-        id: tempId,
-        name: `${originalItem.name} (Outra marca)`,
-        completed: false,
-        price: 0,
-        quantity: '1 un'
-      };
-
-      setLists(prev => prev.map(l => l.id === list.id ? { ...l, items: [...l.items, newItem] } : l));
-
-      // DB Insert logic would go here if we were syncing purely via creating "actions", but insert works locally first
-      const { data, error } = await supabase.from('shopping_items').insert({
-        list_id: list.id,
-        name: newItem.name,
-        quantity: newItem.quantity,
-        price: newItem.price,
-        category: newItem.category,
-        completed: false
-      }).select().single();
-
-      if (data) {
-        setLists(prev => prev.map(l => {
-          if (l.id !== list.id) return l;
-          return {
-            ...l,
-            items: l.items.map(i => i.id === tempId ? { ...i, id: data.id } : i)
-          };
-        }));
-      } else {
-        console.error("Error duplicating item", error);
-      }
-    };
-
-    const onTitleChange = async (newTitle: string) => {
-      setLists(prev => prev.map(l => l.id === list.id ? { ...l, title: newTitle } : l));
-      await supabase.from('shopping_lists').update({ title: newTitle }).eq('id', list.id);
-    };
-
-    const onImportItems = async (items: ShoppingItem[]) => {
-      // Optimistic
-      const newItems = items.map(i => ({
-        ...i,
-        id: Math.random().toString(),
-        completed: false, // Reset status
-        // Keep price/qty as reference
-      }));
-
-      setLists(prev => prev.map(l => l.id === list.id ? { ...l, items: [...l.items, ...newItems] } : l));
-
-      // DB Insert
-      const itemsForDb = items.map(i => ({
-        list_id: list.id,
-        name: i.name,
-        quantity: i.quantity,
-        price: i.price,
-        category: i.category,
-        completed: false
-      }));
-
-      const { data, error } = await supabase.from('shopping_items').insert(itemsForDb).select();
-
-      if (data && data.length > 0) {
-        // Ideally syncing back IDs, but for bulk it's complex. 
-        // We rely on next fetch or simple optimistic match if critical.
-        // Given the usage, simple append is fine.
-      } else {
-        console.error("Error importing items", error);
-        alert("Erro ao importar itens.");
-      }
-    };
-
-    return <ListDetailPage list={list} allLists={lists} onUpdateItem={onUpdateItem} onAddItem={onAddItem} onRemoveItem={onRemoveItem} onTitleChange={onTitleChange} onDuplicateItem={onDuplicateItem} onImportItems={onImportItems} />;
-  };
 
   // Profile updates
   const handleSetProfile = async (action: React.SetStateAction<UserProfile>) => {
@@ -837,7 +882,7 @@ const App: React.FC = () => {
         <main className="flex-1 overflow-hidden">
           <Routes>
             <Route path="/" element={<HomePage lists={lists} onAddList={handleAddList} onDeleteList={handleDeleteList} />} />
-            <Route path="/list/:id" element={<ListDetailWrapper />} />
+            <Route path="/list/:id" element={<ListDetailWrapper lists={lists} setLists={setLists} />} />
             <Route path="/settings" element={<SettingsPage profile={profile} setProfile={handleSetProfile} />} />
           </Routes>
         </main>
